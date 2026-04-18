@@ -1,0 +1,15 @@
+# ============================================================
+# Tambahkan baris-baris ini ke file .env Laravel Anda
+# ============================================================
+
+# URL Python Flask AI Server
+# Ubah sesuai alamat server Python Anda
+PYTHON_AI_SERVER_URL=http://localhost:5000
+
+# Secret key untuk autentikasi ke Python server
+# HARUS SAMA dengan PYTHON_API_SECRET di .env Python server!
+# Generate: php artisan tinker --execute="echo Str::random(64);"
+PYTHON_API_SECRET=ganti-dengan-secret-key-yang-sama-dengan-python-server
+
+# Hapus atau biarkan kosong (tidak dibutuhkan lagi karena pakai Python server)
+# HF_API_TOKEN=

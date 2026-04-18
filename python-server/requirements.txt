@@ -1,0 +1,37 @@
+flask>=2.0.0
+diffusers>=0.21.0
+torch>=2.0.0
+pillow>=10.0.0
+accelerate>=0.25.0
+safetensors>=0.4.0
+
+# ============================================================
+# FILE: python-server/requirements.txt
+# ============================================================
+# Install semua dependensi dengan:
+#   pip install -r requirements.txt
+#
+# Untuk GPU (CUDA), pastikan PyTorch versi CUDA terinstall:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# ============================================================
+
+# Web Framework
+flask>=3.0.0
+flask-cors>=4.0.0
+
+# AI / ML — Hugging Face stack
+torch>=2.1.0
+diffusers>=0.30.0
+transformers>=4.40.0
+accelerate>=0.30.0
+sentencepiece>=0.2.0
+
+# Image processing
+Pillow>=10.0.0
+
+# Utilities
+python-dotenv>=1.0.0
+gunicorn>=21.0.0      # Untuk production deployment
+
+# Opsional: untuk performa lebih baik
+# xformers>=0.0.26    # Memory-efficient attention (CUDA only)

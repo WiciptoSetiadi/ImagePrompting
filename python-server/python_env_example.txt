@@ -1,0 +1,26 @@
+# ============================================================
+# FILE: python-server/.env
+# ============================================================
+# Konfigurasi environment untuk Python AI Server
+# Salin file ini: cp .env.example .env
+# Lalu isi nilai yang sesuai
+# ============================================================
+
+# Port yang digunakan server Flask
+PORT=5000
+
+# Secret key untuk autentikasi dari Laravel
+# Harus SAMA dengan PYTHON_API_SECRET di .env Laravel!
+# Generate dengan: python -c "import secrets; print(secrets.token_hex(32))"
+PYTHON_API_SECRET=ganti-dengan-secret-key-yang-panjang-dan-acak
+
+# Model Stable Diffusion yang digunakan
+# Pastikan Anda sudah accept license di Hugging Face
+SD3_MODEL_ID=stabilityai/stable-diffusion-3-medium-diffusers
+
+# Token Hugging Face (diperlukan untuk model SD3 yang restricted)
+# Dapatkan di: https://huggingface.co/settings/tokens
+HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxx
+
+# URL Laravel (untuk konfigurasi CORS)
+LARAVEL_URL=http://localhost:8000
