@@ -95,7 +95,7 @@ Buka browser dan akses: **http://localhost:8000**
 8. Tempelkan ke file `.env`:
 
 ```env
-HF_API_TOKEN=hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456
+HF_API_TOKEN=HF_YOUR_API_TOKEN
 ```
 
 > ⚠️ **PENTING**: Jangan pernah commit file `.env` ke Git! File ini sudah ada di `.gitignore` secara default.
