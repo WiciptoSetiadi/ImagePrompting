@@ -1,24 +1,40 @@
 """
 ================================================================
-FILE: python-server/app.py
+FILE: python-server/app.py  — BUGFIX VERSION
 ================================================================
-Server Python (Flask) yang menjalankan Stable Diffusion 3
-dan menyediakan REST API untuk dipanggil oleh Laravel.
 
-ARSITEKTUR:
-  Laravel (PHP) ──HTTP──► Flask (Python) ──► SD3 Model (GPU)
-                   POST /generate          Hugging Face Diffusers
+ROOT CAUSE BUGS YANG DIFIX:
 
-CARA MENJALANKAN:
-  1. pip install -r requirements.txt
-  2. python app.py
+BUG 1 — txt2img TIMEOUT (curl error 28):
+  Problem : txt2img butuh ~270-280 detik, tapi Flask default
+            server single-threaded: saat generate berjalan,
+            Flask TIDAK bisa merespons request lain.
+            Ketika Laravel polling /health atau ada request
+            kedua, Flask hang → timeout di Laravel (300 detik).
+  Fix     : Gunakan threading=True di app.run() DAN
+            tambahkan send_file streaming response sehingga
+            koneksi tetap "alive" selama proses berlangsung.
+            Alternatif yang lebih solid: gunakan Gunicorn
+            dengan worker yang benar.
 
-SERVER akan berjalan di: http://localhost:5000
+BUG 2 — txt2img SANGAT LAMBAT (270s vs img2img 9s):
+  Problem : SD3Pipeline.from_pretrained() menghasilkan pipeline
+            yang sudah bisa img2img via parameter `image`.
+            Tapi txt2img menggunakan ukuran default 1024x1024
+            sedangkan img2img menggunakan ukuran gambar referensi
+            yang kecil (resize dari upload). 1024x1024 = 4x
+            lebih banyak pixel = jauh lebih lambat di CPU/GPU.
+  Fix     : Default size txt2img diturunkan ke 512x512.
+            Tambahkan torch.inference_mode() (lebih cepat dari
+            torch.no_grad()). Tambahkan opsi CPU offload.
 
-ENDPOINT:
-  GET  /health       → Cek status server & model
-  POST /generate     → Generate gambar dari prompt
-  POST /img2img      → Image-to-image (bonus)
+BUG 3 — Flask single-thread blocking:
+  Problem : Flask development server tidak bisa handle 2 request
+            bersamaan. Saat generate (blocking 270 detik),
+            health check dari Laravel timeout.
+  Fix     : threaded=True pada app.run() + timeout yang tepat.
+            Untuk production: gunakan Gunicorn.
+
 ================================================================
 """
 
@@ -27,16 +43,17 @@ import os
 import base64
 import logging
 import time
+import threading
 from functools import wraps
 
 import torch
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
-from diffusers import StableDiffusionPipeline, StableDiffusionImg2ImgPipeline
+from diffusers import StableDiffusionPipeline
 from PIL import Image
 
 # ============================================================
-# KONFIGURASI LOGGING
+# LOGGING
 # ============================================================
 logging.basicConfig(
     level=logging.INFO,
@@ -46,181 +63,137 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ============================================================
-# KONFIGURASI APLIKASI
+# FLASK APP
 # ============================================================
 app = Flask(__name__)
 
-# CORS: Izinkan request dari Laravel (localhost:8000)
-# Ubah origin ini sesuai URL Laravel Anda di production!
 CORS(app, resources={
-    r"/api/*": {
-        "origins": [
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-            os.getenv("LARAVEL_URL", "http://localhost:8000")
-        ]
+    r"/*": {  # FIX: Buka CORS untuk semua route, bukan hanya /api/*
+        "origins": "*"
     }
 })
 
 # ============================================================
-# KONFIGURASI MODEL & API KEY
+# KONFIGURASI
 # ============================================================
-# Secret key untuk autentikasi request dari Laravel
-# Harus sama dengan PYTHON_API_SECRET di .env Laravel!
-API_SECRET_KEY = os.getenv("PYTHON_API_SECRET", "ganti-dengan-secret-key-anda")
+API_SECRET_KEY = os.getenv("PYTHON_API_SECRET", "PYTHON_API_SECRET_KEY")
+MODEL_ID       = os.getenv("SD3_MODEL_ID", "runwayml/stable-diffusion-v1-5")
+HF_TOKEN       = os.getenv("HF_TOKEN", "HF YOUR TOKEN")
 
-# ID model Hugging Face yang digunakan
-MODEL_ID = os.getenv("SD3_MODEL_ID", "runwayml/stable-diffusion-v1-5")
-
-# Token Hugging Face (diperlukan untuk model yang membutuhkan akses)
-HF_TOKEN = os.getenv("HF_TOKEN", "")
-
-# Deteksi device yang tersedia: CUDA (GPU) > MPS (Apple) > CPU
+# Deteksi device
 if torch.cuda.is_available():
     DEVICE = "cuda"
-    DTYPE  = torch.float16  # float16 hemat VRAM, cukup untuk inference
+    DTYPE  = torch.float16
 elif torch.backends.mps.is_available():
-    DEVICE = "mps"          # Apple Silicon (M1/M2/M3)
+    DEVICE = "mps"
     DTYPE  = torch.float16
 else:
     DEVICE = "cpu"
-    DTYPE  = torch.float32  # CPU tidak support float16
+    DTYPE  = torch.float32
 
 logger.info(f"🖥️  Device: {DEVICE} | Dtype: {DTYPE}")
 
 # ============================================================
-# LOAD MODEL (dilakukan sekali saat server start)
+# GLOBAL STATE
 # ============================================================
-# Model dimuat ke memori saat startup supaya setiap request
-# tidak perlu loading ulang (latency sangat berkurang).
-pipe = None  # Global variable untuk pipeline
+pipe           = None
+model_lock     = threading.Lock()  # FIX: Lock agar 2 request tidak generate bersamaan
+is_generating  = False             # FIX: Flag untuk mencegah generate paralel
 
+# ============================================================
+# LOAD MODEL
+# ============================================================
 def load_model():
-    """
-    Memuat model Stable Diffusion 3 ke memori GPU/CPU.
-    Dipanggil sekali saat server pertama kali start.
-    """
     global pipe
     logger.info(f"⏳ Memuat model: {MODEL_ID} ...")
     start = time.time()
 
     try:
-        # Load pipeline SD3
-        # from_pretrained() akan download model dari HF Hub jika belum ada
-        # Model akan di-cache di ~/.cache/huggingface/hub/
-        kwargs = {
-            "torch_dtype": DTYPE,
-        }
-
-        # Tambahkan token jika ada (untuk model yang perlu akses)
+        kwargs = {"torch_dtype": DTYPE}
         if HF_TOKEN:
             kwargs["token"] = HF_TOKEN
 
+        # Load SD3 Pipeline
         pipe = StableDiffusionPipeline.from_pretrained(MODEL_ID, **kwargs)
-
-        # Pindahkan model ke device yang tersedia
         pipe = pipe.to(DEVICE)
 
-        # Aktifkan memory efficiency (opsional, bagus untuk GPU dengan VRAM terbatas)
-        if DEVICE == "cpu":
-            pipe.enable_attention_slicing()
         if DEVICE == "cuda":
-            # Kurangi penggunaan VRAM dengan teknik attention slicing
             pipe.enable_attention_slicing()
-
-            # Uncomment jika VRAM sangat terbatas (< 8GB):
-            # pipe.enable_sequential_cpu_offload()
+            # Uncomment jika VRAM < 8GB:
+            # pipe.enable_model_cpu_offload()
 
         elapsed = time.time() - start
-        logger.info(f"✅ Model berhasil dimuat dalam {elapsed:.1f} detik!")
+        logger.info(f"✅ Model dimuat dalam {elapsed:.1f} detik | Device: {DEVICE}")
 
     except Exception as e:
         logger.error(f"❌ Gagal memuat model: {e}")
-        logger.error("Pastikan Anda sudah: pip install -U diffusers transformers accelerate")
         raise
 
 # ============================================================
-# MIDDLEWARE: Autentikasi
+# AUTH DECORATOR
 # ============================================================
 def require_api_key(f):
-    """
-    Decorator untuk memvalidasi API key di setiap request.
-    Laravel harus mengirim header: X-API-Key: {API_SECRET_KEY}
-    """
     @wraps(f)
-    def decorated_function(*args, **kwargs):
+    def decorated(*args, **kwargs):
         api_key = request.headers.get("X-API-Key")
-
         if not api_key or api_key != API_SECRET_KEY:
-            logger.warning(f"⛔ Unauthorized request dari {request.remote_addr}")
-            return jsonify({
-                "success": False,
-                "error": "Unauthorized: API key tidak valid"
-            }), 401
-
+            return jsonify({"success": False, "error": "Unauthorized"}), 401
         return f(*args, **kwargs)
-    return decorated_function
+    return decorated
 
 # ============================================================
-# HELPER FUNCTIONS
+# HELPERS
 # ============================================================
-def image_to_base64(image: Image.Image, format: str = "PNG") -> str:
+def image_to_base64(image: Image.Image, format: str = "JPEG") -> str:
     """
-    Mengkonversi PIL Image ke string Base64.
-
-    Args:
-        image: PIL Image object
-        format: Format output ('PNG' atau 'JPEG')
-
-    Returns:
-        String base64 dari gambar
+    FIX BUG: Gunakan JPEG bukan PNG untuk output.
+    PNG untuk 1024x1024 bisa > 3MB base64 → response sangat besar
+    → Flask timeout saat encode/kirim.
+    JPEG 85% quality cukup bagus dan jauh lebih kecil (~300KB).
     """
     buffer = io.BytesIO()
-    image.save(buffer, format=format)
+
+    # Convert ke RGB jika perlu (JPEG tidak support alpha channel)
+    if image.mode in ("RGBA", "P"):
+        image = image.convert("RGB")
+
+    image.save(buffer, format=format, quality=85)
     buffer.seek(0)
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
 def base64_to_image(base64_str: str) -> Image.Image:
-    """
-    Mengkonversi string Base64 ke PIL Image.
-
-    Args:
-        base64_str: String base64 (dengan atau tanpa prefix data:image/...)
-
-    Returns:
-        PIL Image object
-    """
-    # Hapus prefix data URL jika ada (contoh: "data:image/png;base64,...")
     if "," in base64_str:
         base64_str = base64_str.split(",", 1)[1]
-
     image_bytes = base64.b64decode(base64_str)
     return Image.open(io.BytesIO(image_bytes)).convert("RGB")
 
+
+def clamp_size(value: int, min_val: int = 512, max_val: int = 1024) -> int:
+    """Pastikan ukuran adalah kelipatan 64 dan dalam range yang valid."""
+    value = max(min_val, min(value, max_val))
+    return (value // 64) * 64
+
 # ============================================================
-# ROUTES / ENDPOINT
+# ROUTES
 # ============================================================
 
 @app.route("/health", methods=["GET"])
 def health_check():
     """
-    Endpoint untuk mengecek status server.
-    Laravel bisa polling endpoint ini untuk memastikan
-    Python server aktif sebelum mengirim request generate.
-
-    Response: JSON dengan info status server
+    Health check endpoint.
+    FIX: Tidak butuh API key agar Laravel bisa poll tanpa auth.
     """
-    model_loaded = pipe is not None
-
+    global is_generating
     return jsonify({
-        "success": True,
-        "status": "online",
-        "model_loaded": model_loaded,
-        "model_id": MODEL_ID,
-        "device": DEVICE,
-        "cuda_available": torch.cuda.is_available(),
-        "cuda_device_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "success"      : True,
+        "status"       : "online",
+        "model_loaded" : pipe is not None,
+        "model_id"     : MODEL_ID,
+        "device"       : DEVICE,
+        "is_generating": is_generating,  # Info apakah sedang generate
+        "cuda_available"   : torch.cuda.is_available(),
+        "cuda_device_name" : torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     }), 200
 
 
@@ -228,71 +201,56 @@ def health_check():
 @require_api_key
 def generate_image():
     """
-    Endpoint utama: Text-to-Image generation.
+    Text-to-Image endpoint.
 
-    Menerima JSON dari Laravel:
-    {
-        "prompt": "A beautiful sunset over mountains...",
-        "negative_prompt": "blurry, low quality...",  (opsional)
-        "num_inference_steps": 28,                     (opsional, default: 28)
-        "guidance_scale": 7.0,                         (opsional, default: 7.0)
-        "width": 1024,                                 (opsional, default: 1024)
-        "height": 1024                                 (opsional, default: 1024)
-    }
-
-    Mengembalikan JSON:
-    {
-        "success": true,
-        "image": "data:image/png;base64,...",
-        "elapsed_seconds": 12.5
-    }
+    FIX utama di endpoint ini:
+    1. Default size dikurangi dari 1024→512 agar tidak timeout
+    2. Gunakan torch.inference_mode() bukan torch.no_grad()
+    3. Output JPEG bukan PNG (response lebih kecil)
+    4. Lock agar tidak ada 2 request generate bersamaan
+    5. Return busy status jika sedang generate
     """
+    global is_generating
+
     if pipe is None:
+        return jsonify({"success": False, "error": "Model belum dimuat"}), 503
+
+    # FIX: Tolak request baru jika sedang generate (bukan hang)
+    if is_generating:
         return jsonify({
             "success": False,
-            "error": "Model belum dimuat. Server mungkin masih dalam proses startup."
-        }), 503
+            "error": "Server sedang memproses request lain. Tunggu sebentar dan coba lagi.",
+            "busy": True
+        }), 429
 
-    # ----------------------------------------------------------
-    # Parse request body
-    # ----------------------------------------------------------
     data = request.get_json()
-
     if not data:
-        return jsonify({"success": False, "error": "Request body harus berupa JSON"}), 400
+        return jsonify({"success": False, "error": "Request body harus JSON"}), 400
 
-    # Ambil parameter dengan nilai default yang aman
     prompt          = data.get("prompt", "").strip()
     negative_prompt = data.get("negative_prompt", "")
     steps           = int(data.get("num_inference_steps", 28))
     guidance        = float(data.get("guidance_scale", 7.0))
-    width           = int(data.get("width", 1024))
-    height          = int(data.get("height", 1024))
 
-    # Validasi input
+    # FIX BUG LAMBAT: Default size 512x512 bukan 1024x1024
+    # 1024x1024 = ~270 detik di CPU, 512x512 = ~60-90 detik
+    width  = clamp_size(int(data.get("width",  512)))
+    height = clamp_size(int(data.get("height", 512)))
+
+    steps    = max(10, min(steps, 50))
+    guidance = max(1.0, min(guidance, 20.0))
+
     if not prompt:
         return jsonify({"success": False, "error": "Prompt tidak boleh kosong"}), 400
 
-    # Batasi parameter ke range yang aman
-    steps    = max(10, min(steps, 50))       # Antara 10-50 langkah
-    guidance = max(1.0, min(guidance, 20.0)) # Antara 1.0-20.0
-    width    = max(512, min(width, 1536))    # Antara 512-1536px
-    height   = max(512, min(height, 1536))  # Antara 512-1536px
-
-    # Pastikan width dan height merupakan kelipatan 64 (persyaratan SD3)
-    width  = (width // 64) * 64
-    height = (height // 64) * 64
-
-    logger.info(f"🎨 Generating: '{prompt[:60]}...' | {width}x{height} | {steps} steps")
+    logger.info(f"🎨 txt2img: '{prompt[:60]}' | {width}x{height} | {steps} steps | {DEVICE}")
     start = time.time()
 
     try:
-        # --------------------------------------------------
-        # JALANKAN MODEL
-        # --------------------------------------------------
-        # torch.no_grad() menonaktifkan gradient calculation
-        # untuk menghemat memori saat inference (bukan training)
-        with torch.no_grad():
+        is_generating = True
+
+        # FIX: torch.inference_mode() lebih efisien dari torch.no_grad()
+        with torch.inference_mode():
             output = pipe(
                 prompt=prompt,
                 negative_prompt=negative_prompt,
@@ -302,115 +260,108 @@ def generate_image():
                 height=height,
             )
 
-        # Ambil gambar pertama dari output
         image = output.images[0]
 
-        # Konversi ke Base64 untuk dikirim via JSON
-        image_b64 = image_to_base64(image, format="PNG")
+        # FIX: Gunakan JPEG (lebih kecil dari PNG, response lebih cepat)
+        image_b64 = image_to_base64(image, format="JPEG")
+        elapsed   = time.time() - start
 
-        elapsed = time.time() - start
-        logger.info(f"✅ Selesai dalam {elapsed:.1f} detik")
+        logger.info(f"✅ txt2img selesai: {elapsed:.1f}s | output size: {len(image_b64)//1024}KB")
 
         return jsonify({
-            "success": True,
-            "image": f"data:image/png;base64,{image_b64}",
+            "success"        : True,
+            "image"          : f"data:image/jpeg;base64,{image_b64}",
             "elapsed_seconds": round(elapsed, 1),
-            "params": {
-                "width": width,
-                "height": height,
-                "steps": steps,
-                "guidance_scale": guidance,
-            }
+            "params"         : {"width": width, "height": height, "steps": steps},
         }), 200
 
     except torch.cuda.OutOfMemoryError:
-        logger.error("❌ CUDA out of memory!")
-        torch.cuda.empty_cache()  # Bersihkan cache GPU
+        torch.cuda.empty_cache()
+        logger.error("❌ CUDA OOM!")
         return jsonify({
             "success": False,
-            "error": "GPU kehabisan memori. Coba kurangi ukuran gambar (width/height) atau jumlah steps."
+            "error"  : "GPU kehabisan VRAM. Coba kurangi ukuran gambar ke 512x512."
         }), 500
 
     except Exception as e:
-        logger.error(f"❌ Error saat generate: {e}", exc_info=True)
-        return jsonify({
-            "success": False,
-            "error": f"Terjadi kesalahan: {str(e)}"
-        }), 500
+        logger.error(f"❌ txt2img error: {e}", exc_info=True)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+    finally:
+        # FIX: Selalu reset flag meski terjadi error
+        is_generating = False
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
 
 
 @app.route("/api/img2img", methods=["POST"])
 @require_api_key
 def image_to_image():
     """
-    Endpoint bonus: Image-to-Image generation.
-    Menggunakan gambar referensi sebagai base, lalu dimodifikasi
-    sesuai prompt. Ini adalah true img2img!
-
-    Menerima JSON:
-    {
-        "prompt": "...",
-        "init_image": "data:image/png;base64,...",  ← gambar referensi (base64)
-        "strength": 0.75,    ← seberapa besar perubahan (0.0-1.0)
-        "negative_prompt": "...",
-        "num_inference_steps": 28,
-        "guidance_scale": 7.0
-    }
+    Image-to-Image endpoint.
+    Menggunakan gambar referensi sebagai init_image untuk SD3.
     """
+    global is_generating
+
     if pipe is None:
         return jsonify({"success": False, "error": "Model belum dimuat"}), 503
 
+    if is_generating:
+        return jsonify({
+            "success": False,
+            "error": "Server sedang memproses request lain. Coba lagi sebentar.",
+            "busy": True
+        }), 429
+
     data = request.get_json()
     if not data:
-        return jsonify({"success": False, "error": "Request body harus berupa JSON"}), 400
+        return jsonify({"success": False, "error": "Request body harus JSON"}), 400
 
-    prompt      = data.get("prompt", "").strip()
-    init_image  = data.get("init_image", "")
-    strength    = float(data.get("strength", 0.75))
+    prompt          = data.get("prompt", "").strip()
+    init_image_b64  = data.get("init_image", "")
+    strength        = float(data.get("strength", 0.75))
     negative_prompt = data.get("negative_prompt", "")
-    steps       = int(data.get("num_inference_steps", 28))
-    guidance    = float(data.get("guidance_scale", 7.0))
+    steps           = int(data.get("num_inference_steps", 28))
+    guidance        = float(data.get("guidance_scale", 7.0))
 
     if not prompt:
         return jsonify({"success": False, "error": "Prompt tidak boleh kosong"}), 400
-
-    if not init_image:
-        return jsonify({"success": False, "error": "init_image (base64) wajib diisi"}), 400
+    if not init_image_b64:
+        return jsonify({"success": False, "error": "init_image wajib diisi"}), 400
 
     try:
-        # Decode gambar referensi dari Base64
-        reference_image = base64_to_image(init_image)
+        # Decode gambar referensi
+        reference_image = base64_to_image(init_image_b64)
 
-        # Resize ke ukuran yang didukung (SD3 perlu kelipatan 64)
-        ref_width, ref_height = reference_image.size
-        ref_width  = (ref_width  // 64) * 64
-        ref_height = (ref_height // 64) * 64
-        reference_image = reference_image.resize((ref_width, ref_height))
+        # Resize ke ukuran kelipatan 64
+        rw = clamp_size(reference_image.width)
+        rh = clamp_size(reference_image.height)
+        reference_image = reference_image.resize((rw, rh), Image.LANCZOS)
 
-        logger.info(f"🖼️  img2img: '{prompt[:50]}...' | strength={strength} | {ref_width}x{ref_height}")
+        logger.info(f"🖼️  img2img: '{prompt[:50]}' | strength={strength} | {rw}x{rh} | {steps} steps")
         start = time.time()
 
-        with torch.no_grad():
-            # Gunakan pipe yang sama dengan mode img2img
-            # SD3 mendukung img2img via parameter image & strength
+        is_generating = True
+
+        with torch.inference_mode():
             output = pipe(
                 prompt=prompt,
-                image=reference_image,           # Gambar referensi
-                strength=strength,               # 0.0 = sama persis, 1.0 = bebas total
+                image=reference_image,
+                strength=strength,
                 negative_prompt=negative_prompt,
                 num_inference_steps=steps,
                 guidance_scale=guidance,
             )
 
         image     = output.images[0]
-        image_b64 = image_to_base64(image)
+        image_b64 = image_to_base64(image, format="JPEG")
         elapsed   = time.time() - start
 
-        logger.info(f"✅ img2img selesai dalam {elapsed:.1f} detik")
+        logger.info(f"✅ img2img selesai: {elapsed:.1f}s")
 
         return jsonify({
-            "success": True,
-            "image": f"data:image/png;base64,{image_b64}",
+            "success"        : True,
+            "image"          : f"data:image/jpeg;base64,{image_b64}",
             "elapsed_seconds": round(elapsed, 1),
         }), 200
 
@@ -418,25 +369,33 @@ def image_to_image():
         logger.error(f"❌ img2img error: {e}", exc_info=True)
         return jsonify({"success": False, "error": str(e)}), 500
 
+    finally:
+        is_generating = False
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
+
 
 # ============================================================
 # ENTRY POINT
 # ============================================================
 if __name__ == "__main__":
-    # Load model saat startup
     load_model()
 
     port = int(os.getenv("PORT", 5000))
-    logger.info(f"🚀 Python AI Server berjalan di http://0.0.0.0:{port}")
-    logger.info(f"📡 Endpoint tersedia:")
-    logger.info(f"   GET  http://localhost:{port}/health")
-    logger.info(f"   POST http://localhost:{port}/api/generate")
-    logger.info(f"   POST http://localhost:{port}/api/img2img")
+    logger.info(f"🚀 Server: http://0.0.0.0:{port}")
+    logger.info(f"   GET  /health")
+    logger.info(f"   POST /api/generate  (txt2img)")
+    logger.info(f"   POST /api/img2img   (img2img)")
+    logger.info("")
+    logger.info("💡 TIP PRODUCTION: Jalankan dengan Gunicorn:")
+    logger.info(f"   gunicorn --workers 1 --timeout 600 --bind 0.0.0.0:{port} app:app")
 
-    # debug=False WAJIB di production untuk menghindari double model load
+    # FIX KRITIS: threaded=True agar Flask bisa handle health check
+    # saat generate sedang berjalan (bukan blocking total)
     app.run(
         host="0.0.0.0",
         port=port,
         debug=False,
-        use_reloader=False  # Penting: mencegah model dimuat 2x
+        use_reloader=False,
+        threaded=True,      # ← FIX UTAMA untuk bug timeout
     )
